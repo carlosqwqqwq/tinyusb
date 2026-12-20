@@ -69,6 +69,7 @@ import multiprocessing.connection
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # PYTHONSAFEPATH drops it
 import hil_flash
+import session_child
 import sysview_ci
 import usbtest    # the recovery bounds and the device id; batteries run it as a subprocess
 from helper import agentrc, hil_args, hil_lock, hil_report, hil_tt, hil_util, usb_observe
@@ -1462,74 +1463,75 @@ def test_device_printer_to_cdc(board):
     ser.close()
 
 
+def _run_session(board, script: str, label: str, t, margin) -> tuple:
+    """Run session child `script` (mtp_test.py, usbtmc_test.py) for `board` with enumeration budget `t` s and
+    `margin` s more before its kill: (rc, stdout text). A killed session raises; one that outlived SIGKILL
+    first latches board_wedged, so this board gets no retry, no further flash and no park through the held
+    node. run_cmd keeps what the killed child flushed, the cases that failed before the wedge."""
+    global board_wedged
+    path = Path(__file__).resolve().parent / script
+    fd, pidfile = tempfile.mkstemp(prefix=f'{label.lower()}-session-')
+    os.close(fd)
+    try:
+        r = hil_util.run_cmd(
+            f'{shlex.quote(sys.executable)} {shlex.quote(str(path))} --uid {shlex.quote(board["uid"])} '
+            f'--timeout {t} --pidfile {shlex.quote(pidfile)}',
+            timeout=t + margin)
+        alive = _session_alive(pidfile) if r.returncode == 124 else ''
+    finally:
+        os.unlink(pidfile)
+    out = hil_util.cmd_stdout_text(r.stdout)
+    if r.returncode == 124:
+        if alive:
+            board_wedged = f'{board["name"]}: {label} session {alive} outlived SIGKILL and holds the device'
+        raise AssertionError(f'{label} session wedged (abandoned after {t + margin}s; '
+                             f'{board_wedged or "the session was reaped"}):\n{out[-600:]}')
+    return r.returncode, out
+
+
 def test_device_mtp(board):
     # The whole session lives in mtp_test.py under run_cmd: libmtp calls are synchronous
     # ctypes that block unkillably (D state) on a wedged device, so a disposable process is
     # the only thing the harness can walk away from.
-    uid = board['uid']
-    script = Path(__file__).resolve().parent / 'mtp_test.py'
     # 2x, as master's in-process open_mtp_dev used: libmtp-runtime publishes
     # /dev/libmtp-* only after its SYNCHRONOUS mtp-probe finishes, seconds on a freshly
     # flashed FS board, and the gio unmount eats part of what is left before the first
     # probe. Extracting the session into a subprocess halved this by accident (8s/4s),
     # which fails healthy hardware on the retry.
-    t = 2 * enum_timeout()
-    r = hil_util.run_cmd(
-        f'{shlex.quote(sys.executable)} {shlex.quote(str(script))} --uid {shlex.quote(uid)} --timeout {t}',
-        timeout=t + MTP_SESSION_MARGIN)
-    if r.returncode == 124:
-        # "abandoned", not "killed": a session blocked in a usbfs ioctl (D state) never
-        # receives the SIGKILL -- it lingers until its device path clears, by design
-        raise AssertionError(f'MTP session wedged (abandoned after {t + MTP_SESSION_MARGIN}s; '
-                             f'the session process may linger unkillable in D state)')
-    assert r.returncode == 0, f'MTP session failed (rc {r.returncode}):\n{r.stdout}'
+    rc, out = _run_session(board, 'mtp_test.py', 'MTP', 2 * enum_timeout(), MTP_SESSION_MARGIN)
+    assert rc == 0, f'MTP session failed (rc {rc}):\n{out}'
 
 
-def _usbtmc_session_alive(pidfile: str) -> str:
-    """After run_cmd gave up on usbtmc_test.py: which session is still alive ('pid N'), a session blocked in a
-    usbfs ioctl outlives SIGKILL and keeps the device; '' when it was reaped. Only /proc/<pid>/stat is read,
-    which a D-state process does not block. A session that never recorded itself counts as alive: nothing
-    proves it ended."""
+def _session_alive(pidfile: str) -> str:
+    """After run_cmd gave up on a session child (usbtmc_test.py, mtp_test.py): which session is still alive
+    ('pid N'), a session blocked in a usbfs ioctl outlives SIGKILL and keeps the device; '' when it was reaped.
+    Only /proc stat files are read, which a D-state process does not block. A session that never recorded itself
+    counts as alive: nothing proves it ended."""
     try:
         with open(pidfile) as f:
             pid, start = f.read().split()
     except (OSError, ValueError):
         return 'with an unrecorded pid'
-    return f'pid {pid}' if usbtest._uo().proc_holds({'pid': int(pid), 'start': start}) else ''
+    root = f'{usbtest._uo().PROC_ROOT}/{int(pid)}'
+    leader = session_child.proc_state_start(f'{root}/stat')
+    if leader is None or leader[1] != start:
+        return ''   # gone, or a recycled pid
+    # defensive: an exited leader reads Z, yet a live non-leader thread still counts as the session alive
+    tasks = (session_child.proc_state_start(p) for p in glob.glob(f'{root}/task/*/stat'))
+    return f'pid {pid}' if any(t and t[0] not in ('Z', 'X') for t in tasks) else ''
 
 
 def test_device_usbtmc(board):
     # Raw USBTMC/USB488 requests from usbtmc_test.py, in a child for the same reason as mtp_test.py:
     # a pyusb call blocked in a usbfs ioctl cannot be bounded in-process.
-    global board_wedged
-    uid = board['uid']
-    script = Path(__file__).resolve().parent / 'usbtmc_test.py'
-    t = enum_timeout()
-    fd, pidfile = tempfile.mkstemp(prefix='usbtmc-session-')
-    os.close(fd)
-    try:
-        r = hil_util.run_cmd(
-            f'{shlex.quote(sys.executable)} {shlex.quote(str(script))} --uid {shlex.quote(uid)} --timeout {t} '
-            f'--pidfile {shlex.quote(pidfile)}',
-            timeout=t + USBTMC_SESSION_MARGIN)
-        alive = _usbtmc_session_alive(pidfile) if r.returncode == 124 else ''
-    finally:
-        os.unlink(pidfile)
-    out = hil_util.cmd_stdout_text(r.stdout)
-    if r.returncode == 124:
-        # A session that outlived SIGKILL still holds the device: latch the wedge, as usbtest does, so this
-        # board gets no retry, no further flash and no park through the held node
-        if alive:
-            board_wedged = f'{board["name"]}: USBTMC session {alive} outlived SIGKILL and holds the device'
-        # run_cmd keeps what the killed child flushed: the cases that failed before the wedge
-        raise AssertionError(f'USBTMC session wedged (abandoned after {t + USBTMC_SESSION_MARGIN}s; '
-                             f'{board_wedged or "the session was reaped"}):\n{out[-600:]}')
+    rc, out = _run_session(board, 'usbtmc_test.py', 'USBTMC', enum_timeout(), USBTMC_SESSION_MARGIN)
     lines = out.splitlines()
     fails = [line for line in lines if line.startswith(('FAIL', 'device lost'))]
-    assert r.returncode == 0, f'USBTMC session failed (rc {r.returncode}):\n' + '\n'.join(fails or [out[-600:]])
+    assert rc == 0, f'USBTMC session failed (rc {rc}):\n' + '\n'.join(fails or [out[-600:]])
     # The multi-packet abort and clear cases skip on a high-speed endpoint: show that coverage in the cell
     passed = sum(line.startswith('PASS') for line in lines)
     skipped = sum(line.startswith('SKIP') for line in lines)
+    assert passed + skipped, f'USBTMC session reported no case results (rc 0):\n{out[-600:]}'
     cell = f'{hil_report.REPORT_CELL["pass"]} {passed}/{passed + skipped}'
     return f'{cell} ({skipped} skipped)' if skipped else cell
 

@@ -773,6 +773,7 @@ class _MtpFakeRig:
 
 
 @unittest.skipIf(sys.version_info < (3, 11), 'fake-pymtp steering needs PYTHONSAFEPATH')
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc: mtp_test.py --pidfile reads /proc/self/stat')
 class DeviceMtp(_MtpFakeRig, unittest.TestCase):
     """test_device_mtp end to end: the real mtp_test.py subprocess under run_cmd,
     with the scripted pymtp fake steered in via PYTHONPATH."""
@@ -835,6 +836,7 @@ class DeviceMtp(_MtpFakeRig, unittest.TestCase):
 class SessionPidfile(unittest.TestCase):
     """session_child.write_pidfile's record, read back by hil_test._session_alive."""
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
     def test_the_record_round_trips_and_a_recycled_or_missing_pid_is_told_apart(self):
         with TemporaryDirectory() as d:
             pidfile = Path(d) / 'pid'
@@ -865,6 +867,7 @@ class SessionPidfile(unittest.TestCase):
                 session_child.write_pidfile(str(pidfile))
             self.assertFalse(pidfile.exists())
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
     def test_a_live_thread_behind_an_exited_leader_keeps_the_session_alive(self):
         # defensive: a live non-leader thread behind an exited (Z) leader still counts as the session alive
         child = ('import ctypes, sys, threading, time\n'
@@ -1262,6 +1265,7 @@ class UnidentifiedDeviceIsNotAHang(unittest.TestCase):
         self.assertIn('its serial read gave up', self._stderr(None, True))
 
 
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc: mtp_test.py --pidfile reads /proc/self/stat')
 class MtpGioOrdering(_MtpFakeRig, unittest.TestCase):
     """gio must not run until the device is READY.
 

@@ -648,6 +648,7 @@ def read_disk_file(uid: str, lun: int, fname: str) -> bytes:
 MTP_SESSION_MARGIN = 30  # transfer budget after enumeration; past it the session is killed
 # the usbtmc cases take ~7 s at full speed (stm32l412nucleo); past this after enumeration the session is killed
 USBTMC_SESSION_MARGIN = 30
+SESSION_SCRIPTS = ('mtp_test.py', 'usbtmc_test.py')   # _run_session's children, run with the board's --uid
 # room past the child's OWN enumeration budget for the echo exchange (3 x write + a 2000ms
 # hidapi read) and interpreter start-up, so the outer kill only fires on a real stall
 HID_ECHO_MARGIN = 30
@@ -1516,9 +1517,44 @@ def _session_alive(pidfile: str) -> str:
     leader = session_child.proc_state_start(f'{root}/stat')
     if leader is None or leader[1] != start:
         return ''   # gone, or a recycled pid
-    # defensive: an exited leader reads Z, yet a live non-leader thread still counts as the session alive
-    tasks = (session_child.proc_state_start(p) for p in glob.glob(f'{root}/task/*/stat'))
-    return f'pid {pid}' if any(t and t[0] not in ('Z', 'X') for t in tasks) else ''
+    return f'pid {pid}' if _live_task(root) else ''
+
+
+def _live_task(root: str) -> str:
+    """/proc/<pid> dir `root` while its leader is live, else the task dir of a live thread, '' when none is.
+    Defensive: an exited leader reads Z, yet a live non-leader thread still counts as the process alive, and
+    only that thread's dir still serves its cmdline."""
+    leader = session_child.proc_state_start(f'{root}/stat')
+    if leader is None:
+        return ''
+    if leader[0] not in ('Z', 'X'):
+        return root
+    for task in glob.glob(f'{root}/task/*'):
+        state = session_child.proc_state_start(f'{task}/stat')
+        if state and state[0] not in ('Z', 'X'):
+            return task
+    return ''
+
+
+def _surviving_sessions(uid: str) -> list:
+    """Session children (SESSION_SCRIPTS) alive for the board with serial `uid`: ['mtp_test.py pid N'].
+    Before a battery's first flash they are an earlier run's, one that outlived SIGKILL or whose run was
+    killed first, and can hold the board's usbfs node, which board_wedged does not carry across runs.
+    Matched from the --uid on the command line, never by the device's serial: that is the read a held
+    device blocks. cmdline is read bounded, as dstate_holders reads it."""
+    proc = usb_observe.PROC_ROOT
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return []
+    found = []
+    for pid in pids:
+        task = _live_task(f'{proc}/{pid}')
+        argv = (usb_observe.read_sysfs(f'{task}/cmdline') or '').split('\0') if task else []
+        script = next((Path(a).name for a in argv if Path(a).name in SESSION_SCRIPTS), None)
+        if script and any(a == '--uid' and b == uid for a, b in zip(argv, argv[1:])):
+            found.append(f'{script} pid {pid}')
+    return found
 
 
 def test_device_usbtmc(board):
@@ -2334,7 +2370,14 @@ def _board_battery(board: Board, parked: list) -> tuple:
         # board_wedged does not outlive a cancelled or SIGKILLed run, but its D-state
         # testusb does, and the first flash would block on it (#4126)
         strays = usbtest.strays_on(board['uid'])
-        if strays and (pending := cleanup_pending(board)):
+        if sessions := _surviving_sessions(board['uid']):
+            # as _run_session latches it: no reset is known to free the session's held node
+            held = f'{", ".join(sessions)} of an earlier run holds the device'
+            board_wedged = f'{name}: {held}'
+            log_line(f'{name:25} {held}')
+            if not cleanup_pending(board):   # else board_pending's blocker charges it
+                err_count += 1
+        elif strays and (pending := cleanup_pending(board)):
             # a recovery entry other than openocd_esp resets without consulting the USJ's pending record.
             # Latched: the entry can end mid-battery, and every later flash would block on the unswept
             # stray; board_pending's blocker already charges the error
